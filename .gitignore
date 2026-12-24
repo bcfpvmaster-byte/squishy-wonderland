@@ -1,0 +1,42 @@
+# Gradle files
+.gradle/
+.kotlin/
+build/
+
+# 参考克隆仓库（仅开发参考，不进提交与 APK）
+_refs/
+
+# VibeLab 本地状态与本地发布素材（vibelab.yaml 本体必须提交，勿忽略）
+/.vibelab/
+/assets/
+
+# Local configuration file (sdk path, etc)
+local.properties
+
+# Log/OS Files
+*.log
+.DS_Store
+
+# Android Studio generated files and folders
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+output.json
+
+# IntelliJ
+*.iml
+.idea/
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+
+# Keystore files
+*.jks
+*.keystore
+
+# Google Services (e.g. APIs or Firebase)
+google-services.json
+
+# Android Profiling
+*.hprof
