@@ -1,5 +1,6 @@
 # VibeLab 发布配置（上传时执行 pico-release init/add/commit 会自动补全或校验 app.id 与 commit_sha）
 app:
+  id: "7722663420020998144"
   name: 圣诞捏捏奇境
   slogan: 33款逼真蜡壳捏捏乐，碎壳飞溅二次碾碎，彩色透视下手势解压
   description: |
