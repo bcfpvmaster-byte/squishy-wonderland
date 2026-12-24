@@ -378,3 +378,12 @@ object ToyCatalog {
         "葡萄紫" to "#9B6BDE",
     )
 }
+
+
+/** 玩具摆放/托举方式：默认自动跟手（左手托右手捏，单手则跟随单手）。 */
+enum class PlacementMode(val label: String) {
+    AUTO("自动跟手"),
+    LEFT("左手托举"),
+    RIGHT("右手托举"),
+    FLOAT("悬浮摆放"),
+}

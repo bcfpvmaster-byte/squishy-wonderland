@@ -13,7 +13,7 @@ class LaunchActivity : SpatialLaunchActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (checkSelfPermission(SquishyEngine.HAND_PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this, arrayOf(SquishyEngine.HAND_PERMISSION), 1001)
+            ActivityCompat.requestPermissions(this, arrayOf(SquishyEngine.HAND_PERMISSION, SquishyEngine.EYE_PERMISSION), 1001)
         }
     }
 }

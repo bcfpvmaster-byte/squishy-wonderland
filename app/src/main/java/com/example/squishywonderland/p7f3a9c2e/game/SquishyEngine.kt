@@ -14,6 +14,7 @@ import com.example.squishywonderland.p7f3a9c2e.game.model.FillKind
 import com.example.squishywonderland.p7f3a9c2e.game.model.ShapeKind
 import com.example.squishywonderland.p7f3a9c2e.game.model.TempMode
 import com.example.squishywonderland.p7f3a9c2e.game.model.ToolMode
+import com.example.squishywonderland.p7f3a9c2e.game.model.PlacementMode
 import com.example.squishywonderland.p7f3a9c2e.game.model.ToppingKind
 import com.example.squishywonderland.p7f3a9c2e.game.model.ToyCatalog
 import com.example.squishywonderland.p7f3a9c2e.game.model.ToySpec
@@ -33,6 +34,7 @@ import com.pico.spatial.core.ecs.TransformComponent
 import com.pico.spatial.core.ecs.resource.BlendingMode
 import com.pico.spatial.core.ecs.resource.MeshResource
 import com.pico.spatial.core.ecs.resource.PhysicallyBasedMaterial
+import com.pico.spatial.core.ecs.resource.UnlitMaterial
 import com.pico.spatial.core.ecs.resource.PhysicsMaterialResource
 import com.pico.spatial.core.ecs.resource.ShapeResource
 import com.pico.spatial.core.math.Color4
@@ -42,6 +44,7 @@ import com.pico.spatial.core.math.Vector3
 import com.pico.spatial.tracking.hand.HandJoint
 import com.pico.spatial.tracking.hand.HandPose
 import com.pico.spatial.tracking.hand.HandTrackingProvider
+import com.pico.spatial.tracking.eye.EyeTrackingProvider
 import com.pico.spatial.tracking.hmd.HMDTrackingProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +79,7 @@ class SquishyEngine(private val context: Context) {
     companion object {
         const val TAG = "SquishyEngine"
         const val HAND_PERMISSION = "com.picovr.permission.HAND_TRACKING"
+        const val EYE_PERMISSION = "com.picovr.permission.EYE_TRACKING"
     }
 
     // ==================== Compose 可观察 UI 状态（约 10Hz 刷新一次，避免界面频繁重组） ====================
@@ -84,6 +88,12 @@ class SquishyEngine(private val context: Context) {
     var toolMode by mutableStateOf(ToolMode.FREE)
     var tempMode by mutableStateOf(TempMode.ROOM)
     var trayMaterial by mutableStateOf(TrayMaterial.CERAMIC)
+    var placementMode by mutableStateOf(PlacementMode.AUTO)
+        private set
+    var eyeTrackingActive by mutableStateOf(false)
+        private set
+    var eyePermissionGranted by mutableStateOf(false)
+        private set
     var brokenPercent by mutableIntStateOf(0)
     var looseShards by mutableIntStateOf(0)
     var crushScore by mutableIntStateOf(0)
@@ -146,6 +156,17 @@ class SquishyEngine(private val context: Context) {
 
     // 手势与追踪
     private var handProvider: HandTrackingProvider? = null
+    private var eyeProvider: EyeTrackingProvider? = null
+    private var eyePermRetryTimer = 0f
+    private var handVisualsReady = false
+    private val fingerMarkers = ArrayList<Entity>()
+    private var gazeDotEntity: Entity? = null
+    private val prevPalmLocal = arrayOfNulls<Vector3>(2)
+    private val prevPinchLocal = arrayOfNulls<Vector3>(2)
+    private val wasPinching = BooleanArray(2)
+    private val handPeelCooldown = FloatArray(2)
+    private var peakDeform = 0f
+    private var reboundSoundCooldown = 0f
     private var hmdProvider: HMDTrackingProvider? = null
     private var trackingStarted = false
     private var handPermRetryTimer = 0f
@@ -238,6 +259,54 @@ class SquishyEngine(private val context: Context) {
             setRoughness(roughness)
             setMetallic(metallic)
         }
+    }
+
+    fun changePlacementMode(mode: PlacementMode) {
+        placementMode = mode
+        if (mode == PlacementMode.FLOAT) requestRecenter()
+        lastGestureText = when (mode) {
+            PlacementMode.AUTO -> "智能跟手：伸手入镜玩具自动落入手心，双手时左手托右手捏"
+            PlacementMode.LEFT -> "左手托举：左手掌心托起玩具，右手捏揉"
+            PlacementMode.RIGHT -> "右手托举：右手掌心托起玩具，左手捏揉"
+            PlacementMode.FLOAT -> "悬浮摆放：玩具停在身前托盘位，可用捏合/点按互动"
+        }
+    }
+
+    /** 创建指尖触点光球与眼动注视光点（Unlit 自发光材质，在彩色透视背景上也醒目清晰）。 */
+    private fun ensureHandVisuals() {
+        if (handVisualsReady) return
+        handVisualsReady = true
+        val leftMat = UnlitMaterial.create().apply { setBaseColor(Color4.fromSRGBHex("#FFD166")) }
+        val rightMat = UnlitMaterial.create().apply { setBaseColor(Color4.fromSRGBHex("#FF6B9D")) }
+        for (hi in 0..1) {
+            val mat = if (hi == 0) leftMat else rightMat
+            for (k in 0 until 5) {
+                val e = ModelEntity(unitSphereMesh, mat)
+                e.setParent(gameRoot)
+                e.components[TransformComponent::class.java]?.scaleVector = Vector3(0.0045f, 0.0045f, 0.0045f)
+                e.enabled = false
+                fingerMarkers.add(e)
+            }
+        }
+        val gazeMat = UnlitMaterial.create().apply { setBaseColor(Color4.fromSRGBHex("#7CF5FF")) }
+        val gd = ModelEntity(unitSphereMesh, gazeMat)
+        gd.setParent(gameRoot)
+        gd.components[TransformComponent::class.java]?.scaleVector = Vector3(0.007f, 0.007f, 0.007f)
+        gd.enabled = false
+        gazeDotEntity = gd
+    }
+
+    private fun vscale(v: Vector3, k: Float) = Vector3(v.x * k, v.y * k, v.z * k)
+
+    private fun midPosX(p: Vector3): Float = p.x
+
+    private fun pinchStrengthLocal(pose: HandPose, pinch: com.pico.spatial.tracking.hand.HandPinch?): Float {
+        val pv = if (pinch != null && pinch.isReady) pinch.pinchValue else 0f
+        val a = pose[HandJoint.Index.THUMB_TIP].position
+        val b = pose[HandJoint.Index.INDEX_TIP].position
+        val d = (a - b).length()
+        val distP = ((0.048f - d) / 0.03f).coerceIn(0f, 1f)
+        return maxOf(pv, distP)
     }
 
     private fun makePrimitive(mesh: MeshResource, mat: PhysicallyBasedMaterial, parent: Entity, pos: Vector3, scale: Vector3, pitchDeg: Float = 0f, yawDeg: Float = 0f): ModelEntity {
@@ -859,6 +928,24 @@ class SquishyEngine(private val context: Context) {
             }
         }
 
+        // 眼动追踪权限授予后自动启动 EyeTrackingProvider（仅在全空间可用；模拟器无眼动硬件时静默回退）
+        val eyeGranted = appContext.checkSelfPermission(EYE_PERMISSION) == PackageManager.PERMISSION_GRANTED
+        eyePermissionGranted = eyeGranted
+        if (eyeProvider == null && eyeGranted && trackingStarted) {
+            eyePermRetryTimer += dt
+            if (eyePermRetryTimer > 1.2f) {
+                eyePermRetryTimer = 0f
+                try {
+                    val ep = EyeTrackingProvider()
+                    val er = ep.start()
+                    eyeProvider = ep
+                    Log.i(TAG, "EyeTrackingProvider started: $er")
+                } catch (t: Throwable) {
+                    Log.w(TAG, "EyeTrackingProvider start failed", t)
+                }
+            }
+        }
+
         crushCooldown = max(0f, crushCooldown - dt)
         pokeSoundCooldown = max(0f, pokeSoundCooldown - dt)
         squishSoundTimer = max(0f, squishSoundTimer - dt)
@@ -868,34 +955,127 @@ class SquishyEngine(private val context: Context) {
         if (!placedOnce || recenterPending) {
             placeInFrontOfUser()
         }
-        // 每帧锁定 gameRoot 在容器空间的位置：防止 AttachmentPanel 异步布局完成后带动 SpatialView 根节点偏移
+        ensureHandVisuals()
+        val hpTick = handProvider
+        val hdTick = try { hpTick?.latestData } catch (_: Throwable) { null }
+
+        // 每帧更新摆放位置：默认智能跟手（托在掌心上方），无手或悬浮模式时保持正前方固定锚点。
+        // 用 lerp 平滑插值跟随，手一伸入画面玩具像被吸到掌心一样丝滑过渡，不瞬移。
         val anchor = anchorContainerPos
         val parent = gameRoot.getParent()
-        if (anchor != null && parent != null) {
-            val targetLocal = parent.convertPositionFrom(anchor, null)
-            val cur = gameRoot.components[TransformComponent::class.java]?.position
-            if (cur == null || (cur - targetLocal).length() > 0.0005f) {
-                gameRoot.components[TransformComponent::class.java]?.position = targetLocal
+        if (parent != null) {
+            val modeNow = placementMode
+            var followHand = false
+            var targetGlobal = anchor
+            if (modeNow != PlacementMode.FLOAT) {
+                val hiC = when (modeNow) {
+                    PlacementMode.LEFT -> if (hdTick?.left != null) 0 else -1
+                    PlacementMode.RIGHT -> if (hdTick?.right != null) 1 else -1
+                    else -> if (hdTick?.left != null) 0 else if (hdTick?.right != null) 1 else -1
+                }
+                val poseC = when (hiC) {
+                    0 -> hdTick?.left
+                    1 -> hdTick?.right
+                    else -> null
+                }
+                if (poseC != null) {
+                    try {
+                        val palmG = poseC[HandJoint.Index.PALM].position
+                        if (palmG.length() > 0.05f) {
+                            // 托盘底面托在掌心上方约 2.5cm 处，玩具中心 = 掌心 + (-trayLocalY + 0.025)
+                            targetGlobal = Vector3(palmG.x, palmG.y - trayLocalY + 0.025f, palmG.z)
+                            followHand = true
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+            val desired = if (followHand && targetGlobal != null) targetGlobal else anchor
+            if (desired != null) {
+                val targetLocal = parent.convertPositionFrom(desired, null)
+                val t = gameRoot.components[TransformComponent::class.java]
+                if (t != null) {
+                    val cur = t.position
+                    val a = if (followHand) 0.28f else 0.10f
+                    t.position = Vector3(
+                        cur.x + (targetLocal.x - cur.x) * a,
+                        cur.y + (targetLocal.y - cur.y) * a,
+                        cur.z + (targetLocal.z - cur.z) * a,
+                    )
+                }
             }
         }
         lockPanelPositions()
 
         val contacts = ArrayList<SoftBodySim.Contact>()
         val s = currentSpec
+        var rubIntensity = 0f
+        var rubPan = 0f
 
-        // ---------- A. 手部骨骼手势识别 ----------
-        var gestureLabel = lastGestureText
+        // ---------- 眼动追踪：计算视线与玩具求交，画注视光点并在手捏/戳时做柔和吸附 ----------
+        var gazeLocalHit: Vector3? = null
+        var eyeDataValid = false
+        try {
+            val ep = eyeProvider
+            if (ep != null && eyePermissionGranted) {
+                val ed = ep.latestData
+                val epos = ed?.eyePose?.position
+                if (epos != null && epos.length() > 0.05f) {
+                    eyeDataValid = true
+                    val eyeLocal = gameRoot.convertPositionFrom(epos, null)
+                    val rotLocal = gameRoot.convertRotationFrom(ed.eyePose.rotation, null)
+                    val dirLocal = rotLocal.rotateVector(Vector3(0f, 0f, -1f)).normalize()
+                    val rToy = max(s.rx, max(s.ry, s.rz)) * 1.08f
+                    val b = eyeLocal.x * dirLocal.x + eyeLocal.y * dirLocal.y + eyeLocal.z * dirLocal.z
+                    val cTerm = eyeLocal.length() * eyeLocal.length() - rToy * rToy
+                    val disc = b * b - cTerm
+                    if (disc > 0f) {
+                        val sq = sqrt(disc)
+                        var tHit = -b - sq
+                        if (tHit < 0f) tHit = -b + sq
+                        if (tHit > 0f) {
+                            gazeLocalHit = eyeLocal + dirLocal * tHit
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        eyeTrackingActive = eyeDataValid
+        val gazeDot = gazeDotEntity
+        if (gazeDot != null) {
+            gazeDot.enabled = gazeLocalHit != null
+            if (gazeLocalHit != null) gazeDot.components[TransformComponent::class.java]?.position = gazeLocalHit
+        }
+
+        // ---------- A. 手部骨骼手势识别（捏 / 揉 / 拉 / 满把攥 / 戳 + 眼动辅助） ----------
+        var gestureLabel = if (handTrackingActive) lastGestureText else "🖐 伸出手掌到玩具旁：自动托举，手指捏、掌心揉"
         var handCnt = 0
-        val hp = handProvider
-        if (hp != null) {
+        val hp = hpTick
+        val data = hdTick
+        if (hp != null && data != null) {
             try {
-                val data = hp.latestData
                 val hands = arrayOf(data.left, data.right)
                 val pinches = arrayOf(data.leftPinch, data.rightPinch)
                 handTrackingActive = data.left != null || data.right != null
+                handCnt = (if (data.left != null) 1 else 0) + (if (data.right != null) 1 else 0)
+                val toyRadius = max(s.rx, max(s.ry, s.rz))
+
+                // 眼动吸附函数：只有视线正落在玩具上时才做 26% 的轻量吸附，手仍然是主动作
+                fun assist(p: Vector3): Vector3 {
+                    val g = gazeLocalHit ?: return p
+                    return Vector3(p.x * 0.74f + g.x * 0.26f, p.y * 0.74f + g.y * 0.26f, p.z * 0.74f + g.z * 0.26f)
+                }
+
                 for (hi in 0..1) {
-                    val pose = hands[hi] ?: continue
-                    handCnt++
+                    val pose = hands[hi]
+                    val sideName = if (hi == 0) "左" else "右"
+                    if (pose == null) {
+                        for (k in 0 until 5) fingerMarkers.getOrNull(hi * 5 + k)?.enabled = false
+                        prevPalmLocal[hi] = null
+                        prevPinchLocal[hi] = null
+                        wasPinching[hi] = false
+                        continue
+                    }
+
                     val wrist = jointLocal(pose, HandJoint.Index.WRIST)
                     val indexTip = jointLocal(pose, HandJoint.Index.INDEX_TIP)
                     val thumbTip = jointLocal(pose, HandJoint.Index.THUMB_TIP)
@@ -903,76 +1083,161 @@ class SquishyEngine(private val context: Context) {
                     val middleTip = jointLocal(pose, HandJoint.Index.MIDDLE_TIP)
                     val ringTip = jointLocal(pose, HandJoint.Index.RING_TIP)
                     val littleTip = jointLocal(pose, HandJoint.Index.LITTLE_TIP)
+                    val indexProx = jointLocal(pose, HandJoint.Index.INDEX_PROXIMAL)
+                    val midProx = jointLocal(pose, HandJoint.Index.MIDDLE_PROXIMAL)
+                    val ringProx = jointLocal(pose, HandJoint.Index.RING_PROXIMAL)
+                    val litProx = jointLocal(pose, HandJoint.Index.LITTLE_PROXIMAL)
 
-                    // 判断拇指-食指捏合强度（结合官方 pinchValue 与骨骼距离，双保险）
+                    // 更新指尖自发光触点（托在掌心时能直观看到手指在三维空间里的位置）
+                    val tips = arrayOf(thumbTip, indexTip, middleTip, ringTip, littleTip)
+                    for (k in 0 until 5) {
+                        val mk = fingerMarkers.getOrNull(hi * 5 + k) ?: continue
+                        mk.enabled = true
+                        val mt = mk.components[TransformComponent::class.java]
+                        if (mt != null) {
+                            mt.position = tips[k]
+                            val sc = if (k < 2 && pinchStrengthLocal(pose, pinches[hi]) > 0.5f) 0.0072f else 0.0045f
+                            mt.scaleVector = Vector3(sc, sc, sc)
+                        }
+                    }
+
+                    val pan = (midPosX(palm) / 0.35f).coerceIn(-1f, 1f)
+                    // 捏合强度：结合官方 pinchValue（系统识别捏合）与拇指食指尖距离，双保险
                     val pinchDataVal = pinches[hi]?.let { if (it.isReady) it.pinchValue else 0f } ?: 0f
                     val tx = indexTip.x - thumbTip.x; val ty = indexTip.y - thumbTip.y; val tz = indexTip.z - thumbTip.z
                     val thumbIdxDist = sqrt(tx * tx + ty * ty + tz * tz)
                     val distPinch = ((0.048f - thumbIdxDist) / 0.03f).coerceIn(0f, 1f)
                     val pinchStrength = max(pinchDataVal, distPinch)
 
-                    // 手指弯曲数（指尖到手腕距离比指根近说明弯曲握拳）
-                    fun isCurled(tip: Vector3, proxIndex: HandJoint.Index): Boolean {
-                        val prox = jointLocal(pose, proxIndex)
-                        val dt2 = (tip.x - wrist.x).let { it * it } + (tip.y - wrist.y) * (tip.y - wrist.y) + (tip.z - wrist.z) * (tip.z - wrist.z)
-                        val dp2 = (prox.x - wrist.x) * (prox.x - wrist.x) + (prox.y - wrist.y) * (prox.y - wrist.y) + (prox.z - wrist.z) * (prox.z - wrist.z)
-                        return dt2 < dp2 * 1.12f
+                    fun isCurled(tip: Vector3, prox: Vector3): Boolean {
+                        val dt2 = (tip - wrist).let { it.length() * it.length() }
+                        val dp2 = (prox - wrist).let { it.length() * it.length() }
+                        return dt2 < dp2 * 1.15f
                     }
-                    val curledCount = (if (isCurled(middleTip, HandJoint.Index.MIDDLE_PROXIMAL)) 1 else 0) +
-                        (if (isCurled(ringTip, HandJoint.Index.RING_PROXIMAL)) 1 else 0) +
-                        (if (isCurled(littleTip, HandJoint.Index.LITTLE_PROXIMAL)) 1 else 0)
+                    val idxCurled = isCurled(indexTip, indexProx)
+                    val curledCount = (if (idxCurled) 1 else 0) +
+                        (if (isCurled(middleTip, midProx)) 1 else 0) +
+                        (if (isCurled(ringTip, ringProx)) 1 else 0) +
+                        (if (isCurled(littleTip, litProx)) 1 else 0)
 
-                    val midX = (thumbTip.x + indexTip.x) * 0.5f
-                    val midY = (thumbTip.y + indexTip.y) * 0.5f
-                    val midZ = (thumbTip.z + indexTip.z) * 0.5f
-                    val midR = sqrt(midX * midX + midY * midY + midZ * midZ)
-                    val toyRadius = max(s.rx, max(s.ry, s.rz))
+                    val midPos = Vector3((thumbTip.x + indexTip.x) * 0.5f, (thumbTip.y + indexTip.y) * 0.5f, (thumbTip.z + indexTip.z) * 0.5f)
+                    val midR = midPos.length()
+                    val midSurf = soft.closestSurfacePoint(midPos.x, midPos.y, midPos.z)
+                    val midSurfDist = (midSurf - midPos).length()
 
-                    // 1) 托盘碾碎：捏合或手指伸到托盘附近移动
-                    if ((midY < trayLocalY + 0.055f && abs(midX) < 0.32f && abs(midZ) < 0.25f && pinchStrength > 0.4f) ||
-                        (indexTip.y < trayLocalY + 0.045f && abs(indexTip.x) < 0.31f && abs(indexTip.z) < 0.23f && toolMode == ToolMode.CRUSH)
+                    // 手掌相对上一帧在玩具局部坐标下的位移速度（揉面动作的核心特征）
+                    val prevPalm = prevPalmLocal[hi]
+                    val palmVel = if (prevPalm != null) vscale(palm - prevPalm, 1f / dt) else Vector3.ZERO
+                    val palmSpeed = palmVel.length()
+                    val palmSurf = soft.closestSurfacePoint(palm.x, palm.y, palm.z)
+                    val palmSurfDist = (palmSurf - palm).length()
+                    prevPalmLocal[hi] = palm
+                    handPeelCooldown[hi] = max(0f, handPeelCooldown[hi] - dt)
+
+                    // 1) 托盘上捏合或伸指碾碎碎片
+                    if ((midPos.y < trayLocalY + 0.05f && abs(midPos.x) < 0.30f && abs(midPos.z) < 0.23f && pinchStrength > 0.45f) ||
+                        (indexTip.y < trayLocalY + 0.042f && abs(indexTip.x) < 0.30f && abs(indexTip.z) < 0.22f && toolMode == ToolMode.CRUSH)
                     ) {
                         if (crushCooldown <= 0f) {
-                            crushCooldown = 0.15f
-                            val cx = if (pinchStrength > 0.4f) midX else indexTip.x
-                            val cz = if (pinchStrength > 0.4f) midZ else indexTip.z
+                            crushCooldown = 0.14f
+                            val cx = if (pinchStrength > 0.45f) midPos.x else indexTip.x
+                            val cz = if (pinchStrength > 0.45f) midPos.z else indexTip.z
                             wax.crushAt(cx, cz, 0.07f, 1.2f)
                         }
-                        gestureLabel = "🖐 正在托盘上碾碎碎片"
-                    } else if (pinchStrength > 0.55f && (midR < toyRadius * 1.75f || toolMode == ToolMode.PINCH || toolMode == ToolMode.PEEL)) {
-                        // 2) 双指捏合：捏压两侧软芯；捏住往外扯 -> 拉丝 / 剥壳
-                        val squeeze = (0.06f - thumbIdxDist).coerceIn(0.008f, 0.055f)
-                        contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.PINCH, thumbTip.x, thumbTip.y, thumbTip.z, indexTip.x, indexTip.y, indexTip.z, squeeze, toyRadius * 0.85f))
-                        gestureLabel = if (toolMode == ToolMode.PEEL) "捏住剥壳！向两侧撕开蜡皮" else "双指捏捏中…挤压 Q 弹软芯"
-                    } else if (curledCount >= 2 && palm.length() < toyRadius * 1.85f && toolMode != ToolMode.CRUSH) {
-                        // 3) 满把握拳挤压
-                        contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.GRASP, palm.x, palm.y, palm.z, 0f, 0f, 0f, 0.03f, toyRadius * 1.2f))
-                        gestureLabel = "✊ 满把攥紧大力压爆！"
-                    } else {
-                        // 4) 食指伸出戳戳（食指尖离掌心足够远，且靠近玩具表面）
-                        val idxDistWrist = (indexTip.x - wrist.x) * (indexTip.x - wrist.x) + (indexTip.y - wrist.y) * (indexTip.y - wrist.y) + (indexTip.z - wrist.z) * (indexTip.z - wrist.z)
-                        val prox = jointLocal(pose, HandJoint.Index.INDEX_PROXIMAL)
-                        val proxDistWrist = (prox.x - wrist.x) * (prox.x - wrist.x) + (prox.y - wrist.y) * (prox.y - wrist.y) + (prox.z - wrist.z) * (prox.z - wrist.z)
-                        val indexExtended = idxDistWrist > proxDistWrist * 1.35f
-                        val surf = soft.closestSurfacePoint(indexTip.x, indexTip.y, indexTip.z)
-                        val nearDist = (surf - indexTip).length()
-                        if (indexExtended && (nearDist < 0.032f || toolMode == ToolMode.POKE && nearDist < 0.065f)) {
-                            // 向内的方向：从指尖指向玩具中心方向投影
-                            val ix = -indexTip.x; val iy = -indexTip.y; val iz = -indexTip.z
-                            val il = sqrt(ix * ix + iy * iy + iz * iz).coerceAtLeast(1e-4f)
-                            val depth = ((0.032f - nearDist) / 0.032f * 0.032f + 0.012f).coerceIn(0.008f, 0.042f)
-                            contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.POKE, indexTip.x, indexTip.y, indexTip.z, ix / il, iy / il, iz / il, depth, toyRadius * 0.48f))
-                            gestureLabel = "☝ 食指戳戳乐…蜡壳咔咔裂"
+                        gestureLabel = "🖐 在托盘上碾碎碎片（还能积分解压）"
+                        wasPinching[hi] = false
+                    }
+                    // 2) 双指捏合：捏扁 + 捏住一小块往外拉扯/剥壳（识别“捏”的动作）
+                    else if (pinchStrength > 0.55f && (midSurfDist < 0.058f || (midR < toyRadius * 1.8f) || toolMode == ToolMode.PINCH || toolMode == ToolMode.PEEL)) {
+                        val ap = assist(midPos)
+                        if (!wasPinching[hi]) {
+                            // 刚捏下去瞬间：先给一记脆壳捏裂冲击 + 低沉噗叽声
+                            val hit = wax.applyImpact(ap.x, ap.y, ap.z, toyRadius * 0.7f, 0.85f, tempMode)
+                            if (hit > 0) sound.playCrack(pan, 1.0f)
+                            sound.playDeepSquish(pan, 0.75f)
+                            if (wax.brokenPercent() > 8) gooSim?.ooze(ap, s.coreColor, amount = 2)
                         }
+                        val squeeze = (0.058f - thumbIdxDist).coerceIn(0.012f, 0.06f)
+                        contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.PINCH, thumbTip.x, thumbTip.y, thumbTip.z, indexTip.x, indexTip.y, indexTip.z, squeeze, toyRadius * 0.85f))
+
+                        val prevPinch = prevPinchLocal[hi]
+                        var moveSpeed = 0f
+                        if (prevPinch != null && pinchStrength > 0.68f) {
+                            val dx = ap.x - prevPinch.x; val dy = ap.y - prevPinch.y; val dz = ap.z - prevPinch.z
+                            val dragD = sqrt(dx * dx + dy * dy + dz * dz)
+                            moveSpeed = dragD / dt
+                            if (dragD > 0.0015f) {
+                                // 捏住局部往外扯 -> 软体拉长、蜡壳剥落（橡皮泥拉丝手感）
+                                val stretchDepth = (dragD * 16f).coerceIn(0.005f, 0.045f)
+                                contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.STRETCH, ap.x, ap.y, ap.z, dx / dragD, dy / dragD, dz / dragD, stretchDepth, toyRadius * 0.7f))
+                                if ((dragD > 0.006f || toolMode == ToolMode.PEEL) && handPeelCooldown[hi] <= 0f) {
+                                    handPeelCooldown[hi] = 0.14f
+                                    val peeled = wax.peelAt(Vector3(ap.x, ap.y, ap.z), 0.03f, Vector3(dx / dragD, dy / dragD + 0.25f, dz / dragD), 1.0f)
+                                    if (peeled > 0) {
+                                        sound.play(SoundManager.PEEL, pan = pan, volume = 0.8f)
+                                        gestureLabel = "撕拉剥壳！捏住扯下 $peeled 片脆壳"
+                                    }
+                                }
+                            }
+                            if (moveSpeed > 0.04f) {
+                                rubIntensity = max(rubIntensity, (0.25f + moveSpeed * 3.2f).coerceIn(0.2f, 0.85f))
+                                rubPan = pan
+                            }
+                        }
+                        prevPinchLocal[hi] = midPos
+                        wasPinching[hi] = true
+                        if (!gestureLabel.startsWith("撕拉")) {
+                            gestureLabel = "👌 ${sideName}手双指捏捏中：捏扁软芯" + if (gazeLocalHit != null) "（眼动辅助瞄准）" else ""
+                        }
+                    }
+                    // 3) 满把抓握攥压（3 根及以上手指弯曲包裹玩具）
+                    else if (curledCount >= 3 && palmSurfDist < toyRadius * 1.25f && toolMode != ToolMode.CRUSH) {
+                        contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.GRASP, palm.x, palm.y, palm.z, 0f, 0f, 0f, 0.036f, toyRadius * 1.25f))
+                        rubIntensity = max(rubIntensity, 0.5f)
+                        rubPan = pan
+                        gestureLabel = "✊ ${sideName}手满把攥紧大力压爆！"
+                        wasPinching[hi] = false
+                    }
+                    // 4) 掌心揉压（手掌张开贴近玩具来回搓动 -> 切向揉皱软体 + 摩擦声）——识别“揉”的动作
+                    else if (palmSurfDist < 0.065f && palmSpeed > 0.07f && curledCount <= 2) {
+                        val ap = assist(palmSurf)
+                        val vx = palmVel.x / palmSpeed; val vy = palmVel.y / palmSpeed; val vz = palmVel.z / palmSpeed
+                        val rubDepth = (palmSpeed * 0.075f).coerceIn(0.008f, 0.042f)
+                        // STRETCH 让接触点周围表面顺着手的揉动方向位移（揉面团手感），叠加轻压防止只滑不陷
+                        contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.STRETCH, ap.x, ap.y, ap.z, vx, vy, vz, rubDepth, toyRadius * 0.85f))
+                        val il = sqrt(ap.x * ap.x + ap.y * ap.y + ap.z * ap.z).coerceAtLeast(1e-4f)
+                        contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.POKE, ap.x, ap.y, ap.z, -ap.x / il, -ap.y / il, -ap.z / il, 0.012f, toyRadius * 0.6f))
+                        rubIntensity = max(rubIntensity, (palmSpeed * 2.6f).coerceIn(0.22f, 1f))
+                        rubPan = pan
+                        gestureLabel = "🖐 ${sideName}手掌心揉捏中：面团揉压声随手速变化"
+                        wasPinching[hi] = false
+                    } else {
+                        // 5) 食指伸直戳戳（或指腹慢揉滑动）
+                        val idxWristD2 = (indexTip - wrist).length()
+                        val proxWristD = (indexProx - wrist).length()
+                        val indexExtended = idxWristD2 > proxWristD * 1.35f && !idxCurled
+                        val idxSurf = soft.closestSurfacePoint(indexTip.x, indexTip.y, indexTip.z)
+                        val nearDist = (idxSurf - indexTip).length()
+                        if (indexExtended && (nearDist < 0.032f || (toolMode == ToolMode.POKE && nearDist < 0.06f))) {
+                            val ap = assist(indexTip)
+                            val ix = -ap.x; val iy = -ap.y; val iz = -ap.z
+                            val il = sqrt(ix * ix + iy * iy + iz * iz).coerceAtLeast(1e-4f)
+                            val depth = ((0.032f - nearDist.coerceIn(0f, 0.032f)) * 0.6f + 0.014f).coerceIn(0.01f, 0.04f)
+                            contacts.add(SoftBodySim.Contact(SoftBodySim.ContactKind.POKE, ap.x, ap.y, ap.z, ix / il, iy / il, iz / il, depth, toyRadius * 0.5f))
+                            gestureLabel = "☝ ${sideName}食指戳戳乐…蜡壳咔咔裂"
+                        }
+                        wasPinching[hi] = false
+                        prevPinchLocal[hi] = null
                     }
                 }
                 lastHandCount = handCnt
-                if (!handTrackingActive && pointerDown) gestureLabel = if (pointerIsTray) "正在碾碎托盘上的碎片" else "正在挤压揉捏软芯"
             } catch (t: Throwable) {
                 Log.w(TAG, "read hand tracking error", t)
             }
         } else {
             handTrackingActive = false
+            lastHandCount = 0
+            for (k in 0 until 10) fingerMarkers.getOrNull(k)?.enabled = false
         }
 
         // ---------- B. 点按 / 拖拽（鼠标、手柄射线、眼睛+捏合）回退接触 ----------
@@ -1005,6 +1270,7 @@ class SquishyEngine(private val context: Context) {
                 if (squishSoundTimer <= 0f && dragDist > 0.02f) {
                     squishSoundTimer = 0.24f
                     sound.playSquish((pointerCurLocal.x / 0.2f).coerceIn(-1f, 1f), 0.5f)
+                    rubIntensity = max(rubIntensity, 0.42f)
                 }
             }
             if (pointerIdleSec < 0.8f || gestureLabel.isBlank()) {
@@ -1017,6 +1283,21 @@ class SquishyEngine(private val context: Context) {
 
         // ---------- C. 推进软体物理 ----------
         soft.step(dt, contacts, tempMode)
+
+        // 连续湿黏揉捏循环音效：手揉得越快声音越明显、音调微升；一松手 0.2 秒内柔和淡出
+        if (rubIntensity > 0.04f && soundOn) {
+            sound.updateRubLoop(rubIntensity.coerceIn(0f, 1f), rubPan)
+        } else {
+            sound.stopRubLoop()
+        }
+        // 松手慢回弹 Q 弹啵啵声：形变峰值明显回落时触发一次
+        reboundSoundCooldown = max(0f, reboundSoundCooldown - dt)
+        if (soft.deformAmount > peakDeform) peakDeform = soft.deformAmount
+        else if (peakDeform > 0.16f && soft.deformAmount < peakDeform * 0.68f && reboundSoundCooldown <= 0f) {
+            sound.playReboundPop((peakDeform * 1.6f).coerceIn(0.25f, 0.65f))
+            reboundSoundCooldown = 0.36f
+            peakDeform = soft.deformAmount
+        }
 
         // 把软芯位置、法线、顶点色写入软芯网格
         System.arraycopy(soft.pos, 0, cmesh.positions, 0, cmesh.positions.size)
@@ -1036,7 +1317,7 @@ class SquishyEngine(private val context: Context) {
             val n = wax.applyImpact(0f, 0f, 0f, s.rx * 1.6f, 1.2f, tempMode, 0f, 0.6f, 0f)
             gooSim?.burst(Vector3(0f, s.ry * 0.2f, 0f), s.filling, s.coreColor, s.coreColor2, count = 40, force = 1.7f)
             sound.playCrack(0f, 1.2f)
-            sound.play(SoundManager.SPLAT, volume = 0.9f)
+            sound.playJuicySplat(0f, 0.95f)
             eventBanner = "💥 满把捏爆！$n 块蜡壳飞射，爆浆狂流～ 快在托盘上碾碎它们！"
         }
         if (soft.deformAmount < 0.3f) reburstTriggered = false
@@ -1109,7 +1390,21 @@ class SquishyEngine(private val context: Context) {
     private fun placeInFrontOfUser() {
         var hmdPos = Vector3(0f, 1.38f, 0f)
         var forward = Vector3(0f, 0f, -1f)
+        var usedEye = false
+        // 优先用眼动视线落点：眼睛看向哪里，「对准视线」就把玩具放到那里
         try {
+            val ep = eyeProvider
+            if (ep != null && eyePermissionGranted) {
+                val epPose = ep.latestData?.eyePose
+                if (epPose != null && epPose.position.length() > 0.05f) {
+                    hmdPos = epPose.position
+                    val gdir = epPose.rotation.rotateVector(Vector3(0f, 0f, -1f))
+                    forward = gdir
+                    usedEye = true
+                }
+            }
+        } catch (_: Throwable) {}
+        if (!usedEye) try {
             val hmdData = hmdProvider?.latestData
             if (hmdData != null) {
                 hmdPos = hmdData.hmdPose.position
@@ -1123,11 +1418,11 @@ class SquishyEngine(private val context: Context) {
         }
         // hmdPose 是全局追踪坐标，在 FullSpace Stage 下与 SpatialContainer 坐标一致
         val targetY = (hmdPos.y - 0.25f).coerceIn(0.85f, 1.45f)
-        val targetContainer = Vector3(
-            hmdPos.x + forward.x * 0.50f,
-            targetY,
-            hmdPos.z + forward.z * 0.50f,
-        )
+        val targetContainer = if (usedEye) {
+            Vector3(hmdPos.x + forward.x * 0.42f, hmdPos.y + forward.y * 0.42f, hmdPos.z + forward.z * 0.42f)
+        } else {
+            Vector3(hmdPos.x + forward.x * 0.50f, targetY, hmdPos.z + forward.z * 0.50f)
+        }
         val targetY2 = (targetContainer.y + 0.06f).coerceIn(0.9f, 1.5f)
         val target2 = Vector3(targetContainer.x, targetY2, targetContainer.z)
         val localInViewSpace = try {
@@ -1150,6 +1445,7 @@ class SquishyEngine(private val context: Context) {
         disposed = true
         try { scope?.cancel() } catch (_: Throwable) {}
         try { handProvider?.stop() } catch (_: Throwable) {}
+        try { eyeProvider?.stop() } catch (_: Throwable) {}
         try { hmdProvider?.stop() } catch (_: Throwable) {}
         try { gooSim?.release() } catch (_: Throwable) {}
         try { coreMeshRes?.release() } catch (_: Throwable) {}

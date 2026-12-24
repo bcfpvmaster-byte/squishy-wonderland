@@ -30,6 +30,7 @@ import androidx.core.app.ActivityCompat
 import com.example.squishywonderland.p7f3a9c2e.game.SquishyEngine
 import com.example.squishywonderland.p7f3a9c2e.game.model.TempMode
 import com.example.squishywonderland.p7f3a9c2e.game.model.ToolMode
+import com.example.squishywonderland.p7f3a9c2e.game.model.PlacementMode
 import com.example.squishywonderland.p7f3a9c2e.game.model.ToppingKind
 import com.example.squishywonderland.p7f3a9c2e.game.model.ToyCatalog
 import com.example.squishywonderland.p7f3a9c2e.game.model.ToyCategory
@@ -68,9 +69,15 @@ fun HomeStage() {
     val engine = remember { SquishyEngine(context) }
 
     fun requestHandPermission() {
-        val granted = context.checkSelfPermission(SquishyEngine.HAND_PERMISSION) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (!granted && activity != null) {
-            ActivityCompat.requestPermissions(activity, arrayOf(SquishyEngine.HAND_PERMISSION), 1001)
+        val toAsk = arrayListOf<String>()
+        if (context.checkSelfPermission(SquishyEngine.HAND_PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            toAsk.add(SquishyEngine.HAND_PERMISSION)
+        }
+        if (context.checkSelfPermission(SquishyEngine.EYE_PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            toAsk.add(SquishyEngine.EYE_PERMISSION)
+        }
+        if (toAsk.isNotEmpty() && activity != null) {
+            ActivityCompat.requestPermissions(activity, toAsk.toTypedArray(), 1001)
         }
     }
 
@@ -248,6 +255,15 @@ private fun RightPanelContent(engine: SquishyEngine) {
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        Text("手托方式（玩具放手心）", color = PicoTheme.colorScheme.labelPrimary, style = PicoTheme.typography.labelMedium)
+        for (row in PlacementMode.entries.chunked(2)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (pm in row) {
+                    ToggleableChip(label = { Text(when(pm) { PlacementMode.AUTO -> "跟手"; PlacementMode.LEFT -> "左托"; PlacementMode.RIGHT -> "右托"; PlacementMode.FLOAT -> "悬浮" }, softWrap = false, maxLines = 1) }, isToggleOn = engine.placementMode == pm, onClick = { engine.changePlacementMode(pm) })
+                }
+            }
+        }
+
         Text("冰箱手感温度", color = PicoTheme.colorScheme.labelPrimary, style = PicoTheme.typography.labelMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             for (tm in TempMode.entries) {
@@ -277,7 +293,7 @@ private fun RightPanelContent(engine: SquishyEngine) {
             Button(onClick = { engine.crushTrayAll() }) { Text("碾整盘") }
         }
         Text(
-            text = (if (engine.handTrackingActive) "🖐 手势识别已连接" else "🖐 支持手势/射线点按") + " · " + engine.lastGestureText,
+            text = (if (engine.handTrackingActive) "🖐 手势已连" else "🖐 等待手部入镜") + (if (engine.eyeTrackingActive) " · 👁 眼动已连" else " · 👁 未连接") + " · " + engine.lastGestureText,
             color = PicoTheme.colorScheme.labelSecondary,
             style = PicoTheme.typography.bodySmall,
         )

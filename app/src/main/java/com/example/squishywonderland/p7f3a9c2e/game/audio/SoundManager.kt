@@ -35,12 +35,17 @@ class SoundManager(private val context: Context) {
         const val CRUSH = 10
         const val REBOUND = 11
         const val BELL = 12
+        const val SQUISH_LOOP = 13
+        const val SQUISH_DEEP = 14
+        const val SPLAT_JUICY = 15
+        const val REBOUND_POP = 16
 
         private val RES_IDS = intArrayOf(
             R.raw.crack_1, R.raw.crack_2, R.raw.crack_3,
             R.raw.peel, R.raw.squish, R.raw.pop, R.raw.splat,
             R.raw.shard_ceramic, R.raw.shard_wood, R.raw.shard_silicone,
             R.raw.crush, R.raw.rebound, R.raw.bell,
+            R.raw.squish_loop, R.raw.squish_deep, R.raw.splat_juicy, R.raw.rebound_pop,
         )
     }
 
@@ -55,6 +60,11 @@ class SoundManager(private val context: Context) {
 
     private var mediaPlayer: MediaPlayer? = null
     private var released = false
+
+    // 连续揉捏循环声道状态：手一直揉时保持一条循环流，每帧平滑改音量/音调，避免断续“突突”声
+    private var rubStreamId: Int = 0
+    private var rubVolSmooth: Float = 0f
+    private var rubIdleFrames: Int = 0
 
     // 节流：同类声音最短间隔（毫秒），避免一帧内几十个碎片一起响导致削波爆音
     private val lastPlayMs = LongArray(RES_IDS.size)
@@ -159,9 +169,52 @@ class SoundManager(private val context: Context) {
         return bgmEnabled
     }
 
+    /** 更新连续湿黏揉捏循环声：intensity 0..1 表示揉捏强度/手速，每帧调用，内部做平滑包络。 */
+    fun updateRubLoop(intensity: Float, pan: Float = 0f) {
+        if (released || !soundEnabled) return
+        val target = intensity.coerceIn(0f, 1f)
+        rubVolSmooth = rubVolSmooth * 0.78f + target * 0.22f
+        val sid = sampleIds[SQUISH_LOOP]
+        if (sid == 0 || synchronized(loadedIds) { loadedIds[sid] != true }) return
+        try {
+            if (rubStreamId == 0) {
+                if (rubVolSmooth < 0.03f) return
+                val p = pan.coerceIn(-1f, 1f)
+                val theta = (p + 1f) * 0.25f * Math.PI.toFloat()
+                rubStreamId = pool.play(sid, (cos(theta) * rubVolSmooth).coerceIn(0f, 1f), (sin(theta) * rubVolSmooth).coerceIn(0f, 1f), 1, -1, 0.95f)
+            } else {
+                val vol = if (rubVolSmooth < 0.025f) 0f else (rubVolSmooth * 0.85f).coerceIn(0f, 0.9f)
+                pool.setVolume(rubStreamId, vol, vol)
+                pool.setRate(rubStreamId, (0.85f + rubVolSmooth * 0.45f).coerceIn(0.75f, 1.5f))
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /** 停止循环揉捏声（松手离开玩具或关闭音效时调用）。 */
+    fun stopRubLoop() {
+        rubVolSmooth = 0f
+        if (rubStreamId != 0) {
+            try { pool.stop(rubStreamId) } catch (_: Throwable) {}
+            rubStreamId = 0
+        }
+    }
+
+    fun playDeepSquish(pan: Float = 0f, volume: Float = 0.75f) {
+        play(SQUISH_DEEP, pan = pan, volume = volume, pitch = 0.95f, pitchJitter = 0.14f, minIntervalMs = 70)
+    }
+
+    fun playJuicySplat(pan: Float = 0f, volume: Float = 0.85f) {
+        play(SPLAT_JUICY, pan = pan, volume = volume, pitch = 0.96f, pitchJitter = 0.12f, minIntervalMs = 90)
+    }
+
+    fun playReboundPop(volume: Float = 0.5f) {
+        play(REBOUND_POP, pan = 0f, volume = volume.coerceIn(0.15f, 0.8f), pitch = 1f, pitchJitter = 0.18f, minIntervalMs = 140)
+    }
+
     fun release() {
         if (released) return
         released = true
+        stopRubLoop()
         try { pool.release() } catch (_: Throwable) {}
         try {
             mediaPlayer?.release()

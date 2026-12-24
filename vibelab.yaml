@@ -24,8 +24,8 @@ app:
     - assets/detail-6.jpg
   videos: []
 version:
-  name: 1.0.0
-  notes: 首版本发布：33 款 3D 蜡壳捏捏乐、Voronoi 裂纹剥落、体积守恒软体、碎片落盘二次碾碎、爆浆流体、DIY 淋蜡速冻、全手势与彩色透视叠加。
+  name: 1.1.0
+  notes: 1.1.0 交互大升级：捏捏乐直接托在手掌心上跟随手部移动（智能跟手/左托/右托/悬浮四档），强化双指捏合拉伸剥壳与掌心揉压识别，支持指尖触点光球、眼动追踪注视光点与眼看哪捏哪吸附，新增随手速变化的湿黏揉捏循环音效与松手回弹音效。
 build:
   # TODO: 上传前替换为你的 GitHub 仓库地址（VibeLab 云端将从该仓库按 commit SHA 拉取 Android Spatial 源码构建）
   repo_url: https://github.com/bcfpvmaster-byte/squishy-wonderland
